@@ -29,6 +29,11 @@ on:
         required: false
         type: boolean
         default: false
+      publish_docker:
+        description: 'Publish Docker image (testing/stable with CLI only)'
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -41,6 +46,9 @@ jobs:
     permissions:
       actions: read
       contents: write
+    outputs:
+      build_cli: ${{ steps.manifest.outputs.build_cli }}
+      manifest_sha256: ${{ steps.manifest_digest.outputs.sha256 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -175,6 +183,17 @@ jobs:
             echo "build_windows_gui=$(jq -r '.build.windows_gui' "$manifest")"
             echo "build_linux_gui=$(jq -r '.build.linux_gui' "$manifest")"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Compute build manifest digest
+        id: manifest_digest
+        run: |
+          set -euo pipefail
+          sha256=$(sha256sum build-metadata/build-manifest.json | awk '{print $1}')
+          if [[ ! "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "invalid build-manifest.json sha256: $sha256" >&2
+            exit 1
+          fi
+          echo "sha256=${sha256}" >> "$GITHUB_OUTPUT"
 
       - name: Download CLI artifacts
         if: steps.manifest.outputs.build_cli == 'true'
@@ -478,3 +497,26 @@ jobs:
           api_id: ${{ secrets.API_ID }}
           api_hash: ${{ secrets.API_HASH }}
           method: sendFile
+
+  publish_docker:
+    name: Publish Docker image
+    needs: publish
+    if: >-
+      needs.publish.result == 'success' &&
+      inputs.publish_docker &&
+      (inputs.channel == 'testing' || inputs.channel == 'stable') &&
+      needs.publish.outputs.build_cli == 'true'
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
+    with:
+      channel: ${{ inputs.channel }}
+      build_run_id: ${{ inputs.build_run_id }}
+      publish_release: ${{ inputs.publish_release }}
+      expected_manifest_sha256: ${{ needs.publish.outputs.manifest_sha256 }}
+      update_rolling: true
+    secrets:
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}

@@ -1,0 +1,752 @@
+name: Publish Docker Images
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: 'Release channel (testing or stable)'
+        required: true
+        type: string
+      build_run_id:
+        description: 'Successful build workflow run ID'
+        required: true
+        type: string
+      publish_release:
+        description: 'Publish type (pre-release or release)'
+        required: true
+        type: string
+      expected_manifest_sha256:
+        description: 'Expected SHA-256 of build-manifest.json verified by caller'
+        required: true
+        type: string
+      update_rolling:
+        description: 'Update channel rolling tag (latest / latest-beta / latest-testing)'
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      GHCR_TOKEN:
+        description: 'Optional PAT with write:packages for ghcr.io/ref1nd/sing-box'
+        required: false
+    outputs:
+      image:
+        description: 'Published container image name'
+        value: ${{ jobs.merge.outputs.image }}
+      image_digest:
+        description: 'Published multi-arch image index digest'
+        value: ${{ jobs.merge.outputs.image_digest }}
+      version_tag:
+        description: 'Published version tag'
+        value: ${{ jobs.merge.outputs.version_tag }}
+      rolling_tag:
+        description: 'Published rolling tag (empty if skipped)'
+        value: ${{ jobs.merge.outputs.rolling_tag }}
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: 'Release channel'
+        required: true
+        type: choice
+        options:
+          - testing
+          - stable
+        default: testing
+      build_run_id:
+        description: 'Successful build workflow run ID'
+        required: true
+        type: string
+      publish_release:
+        description: 'Publish type'
+        required: true
+        type: choice
+        options:
+          - pre-release
+          - release
+        default: pre-release
+      update_rolling:
+        description: 'Update channel rolling tag (latest / latest-beta / latest-testing)'
+        required: false
+        type: boolean
+        default: true
+
+env:
+  REGISTRY: ghcr.io
+  REGISTRY_IMAGE: ghcr.io/ref1nd/sing-box
+  SOURCE_REPOSITORY: reF1nd/sing-box
+
+jobs:
+  prepare:
+    name: Prepare Docker build (${{ inputs.channel }} run ${{ inputs.build_run_id }})
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      attestations: read
+    outputs:
+      version: ${{ steps.manifest.outputs.version }}
+      source_sha: ${{ steps.manifest.outputs.source_sha }}
+      version_tag: ${{ steps.manifest.outputs.version_tag }}
+      rolling_tag: ${{ steps.manifest.outputs.rolling_tag }}
+      matrix: ${{ steps.manifest.outputs.matrix }}
+    steps:
+      - name: Validate inputs and build workflow run
+        id: build_run
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          UPDATE_ROLLING: ${{ inputs.update_rolling }}
+          EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_BRANCH: ${{ github.ref_name }}
+          EXPECTED_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REPOSITORY" != "reF1nd/sing-box-releases" ]]; then
+            echo "unsupported repository: $GITHUB_REPOSITORY" >&2
+            exit 1
+          fi
+          if [[ "$EXPECTED_REF" != "refs/heads/dev" || "$EXPECTED_BRANCH" != "dev" ]]; then
+            echo "docker workflow must run on refs/heads/dev, got $EXPECTED_REF" >&2
+            exit 1
+          fi
+
+          case "$CHANNEL" in
+            testing)
+              expected_workflow='.github/workflows/build-testing.yml'
+              ;;
+            stable)
+              expected_workflow='.github/workflows/build-stable.yml'
+              ;;
+            *)
+              echo "unsupported Docker release channel: $CHANNEL (only testing and stable are supported)" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$PUBLISH_RELEASE" in
+            pre-release|release)
+              ;;
+            *)
+              echo "unsupported publish_release value: $PUBLISH_RELEASE" >&2
+              exit 1
+              ;;
+          esac
+
+          case "$UPDATE_ROLLING" in
+            true|false)
+              ;;
+            *)
+              echo "invalid update_rolling value: $UPDATE_ROLLING" >&2
+              exit 1
+              ;;
+          esac
+
+          if [[ ! "$BUILD_RUN_ID" =~ ^[1-9][0-9]*$ ]]; then
+            echo "invalid build run ID: $BUILD_RUN_ID" >&2
+            exit 1
+          fi
+
+          require_manifest_sha256="false"
+          if [[ "$WORKFLOW_REF" != "${GITHUB_REPOSITORY}/.github/workflows/docker.yml@${EXPECTED_REF}" ]]; then
+            require_manifest_sha256="true"
+          fi
+          if [[ "$require_manifest_sha256" == "true" || -n "$EXPECTED_MANIFEST_SHA256" ]]; then
+            if [[ ! "$EXPECTED_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "invalid or missing expected_manifest_sha256 (workflow_ref=$WORKFLOW_REF)" >&2
+              exit 1
+            fi
+          fi
+
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_RUN_ID")
+          workflow_id=$(jq -r '.workflow_id' <<< "$run_json")
+          workflow_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow_id")
+
+          jq -e \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg branch "$EXPECTED_BRANCH" \
+            --argjson run_id "$BUILD_RUN_ID" \
+            '.id == $run_id
+              and .repository.full_name == $repository
+              and .event == "workflow_dispatch"
+              and .status == "completed"
+              and .conclusion == "success"
+              and .head_branch == $branch' \
+            <<< "$run_json" >/dev/null
+          jq -e \
+            --arg workflow "$expected_workflow" \
+            '.path == $workflow' \
+            <<< "$workflow_json" >/dev/null
+
+          {
+            echo "workflow=$expected_workflow"
+            echo "head_sha=$(jq -r '.head_sha' <<< "$run_json")"
+            echo "require_manifest_sha256=$require_manifest_sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download build manifest
+        uses: actions/download-artifact@v8
+        with:
+          name: build-manifest
+          path: build-metadata
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.build_run_id }}
+
+      - name: Verify build manifest integrity and attestation
+        env:
+          REQUIRE_MANIFEST_SHA256: ${{ steps.build_run.outputs.require_manifest_sha256 }}
+          EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
+          EXPECTED_WORKFLOW: ${{ steps.build_run.outputs.workflow }}
+          EXPECTED_HEAD_SHA: ${{ steps.build_run.outputs.head_sha }}
+          EXPECTED_BRANCH: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          manifest="build-metadata/build-manifest.json"
+          if [[ ! -f "$manifest" || -L "$manifest" ]]; then
+            echo "missing regular build-manifest.json in build-metadata" >&2
+            exit 1
+          fi
+          entry_count=$(find build-metadata -mindepth 1 | wc -l | tr -d '[:space:]')
+          if [[ "$entry_count" != "1" ]]; then
+            echo "unexpected extra files in build-metadata (count=$entry_count)" >&2
+            exit 1
+          fi
+
+          actual_sha256=$(sha256sum "$manifest" | awk '{print $1}')
+          if [[ "$REQUIRE_MANIFEST_SHA256" == "true" || -n "$EXPECTED_MANIFEST_SHA256" ]]; then
+            if [[ "$actual_sha256" != "$EXPECTED_MANIFEST_SHA256" ]]; then
+              echo "build-manifest.json sha256 mismatch: expected $EXPECTED_MANIFEST_SHA256, got $actual_sha256" >&2
+              exit 1
+            fi
+          fi
+
+          gh attestation verify "$manifest" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/${EXPECTED_WORKFLOW}" \
+            --source-ref "refs/heads/${EXPECTED_BRANCH}" \
+            --source-digest "$EXPECTED_HEAD_SHA"
+
+      - name: Validate build manifest and generate Docker matrix
+        id: manifest
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          UPDATE_ROLLING: ${{ inputs.update_rolling }}
+          EXPECTED_BRANCH: ${{ github.ref_name }}
+          EXPECTED_HEAD_SHA: ${{ steps.build_run.outputs.head_sha }}
+          EXPECTED_WORKFLOW: ${{ steps.build_run.outputs.workflow }}
+        run: |
+          set -euo pipefail
+          manifest="build-metadata/build-manifest.json"
+
+          jq -e \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg branch "$EXPECTED_BRANCH" \
+            --arg head_sha "$EXPECTED_HEAD_SHA" \
+            --arg workflow "$EXPECTED_WORKFLOW" \
+            --argjson run_id "$BUILD_RUN_ID" \
+            '.schema_version == 1
+              and .workflow == $workflow
+              and .repository == $repository
+              and .head_branch == $branch
+              and .head_sha == $head_sha
+              and .run_id == $run_id
+              and (.run_attempt | type == "number" and . >= 1 and floor == .)
+              and (.version | test("^[0-9A-Za-z][0-9A-Za-z.+-]*$"))
+              and (.source_sha | test("^[0-9a-f]{40}$"))
+              and (.built_at | type == "string" and length > 0)
+              and (.build.cli == true)
+              and (.build.android_gui | type == "boolean")
+              and (.build.windows_gui | type == "boolean")
+              and (.build.linux_gui | type == "boolean")
+              and (.artifacts | type == "array" and length > 0)
+              and ((.artifacts | map(.path) | unique | length) == (.artifacts | length))
+              and all(.artifacts[];
+                (.path | type == "string" and length > 0)
+                and (.path | startswith("/") | not)
+                and (.path | split("/") | all(. != ".."))
+                and (.sha256 | test("^[0-9a-f]{64}$"))
+                and (.size | type == "number" and . >= 0 and floor == .))' \
+            "$manifest" >/dev/null
+
+          version=$(jq -r '.version' "$manifest")
+          source_sha=$(jq -r '.source_sha' "$manifest")
+          version_tag="v${version}"
+
+          if [[ ! "$version_tag" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "version tag '${version_tag}' is not a valid Docker tag (only [A-Za-z0-9_.-], max 128 chars)" >&2
+            exit 1
+          fi
+
+          rolling_tag=""
+          if [[ "$UPDATE_ROLLING" == "true" ]]; then
+            case "${CHANNEL}:${PUBLISH_RELEASE}" in
+              testing:pre-release|testing:release)
+                rolling_tag="latest-testing"
+                ;;
+              stable:pre-release)
+                rolling_tag="latest-beta"
+                ;;
+              stable:release)
+                rolling_tag="latest"
+                ;;
+              *)
+                echo "unsupported channel/publish_release combination: ${CHANNEL}:${PUBLISH_RELEASE}" >&2
+                exit 1
+                ;;
+            esac
+          fi
+
+          matrix=$(jq -nc \
+            --arg version "$version" \
+            --slurpfile manifest "$manifest" '
+            def pick($arch; $platform):
+              "sing-box-\($version)-linux-\($arch)-musl.tar.gz" as $path
+              | ($manifest[0].artifacts | map(select(.path == $path))) as $matches
+              | if ($matches | length) != 1 then
+                  error("missing or duplicate manifest entry for \($path)")
+                elif ($matches[0].size <= 0) then
+                  error("invalid non-positive size for \($path)")
+                else
+                  {
+                    arch: $arch,
+                    platform: $platform,
+                    artifact_name: "binary-linux-\($arch)-musl",
+                    archive_path: $path,
+                    expected_sha256: $matches[0].sha256,
+                    expected_size: $matches[0].size
+                  }
+                end;
+            [
+              pick("amd64"; "linux/amd64"),
+              pick("arm64"; "linux/arm64")
+            ]')
+
+          {
+            echo "version=${version}"
+            echo "source_sha=${source_sha}"
+            echo "version_tag=${version_tag}"
+            echo "rolling_tag=${rolling_tag}"
+            echo "matrix=${matrix}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Prepared Docker build: version=${version}, source_sha=${source_sha}, version_tag=${version_tag}, rolling_tag=${rolling_tag:-<skipped>}"
+
+  build_image:
+    name: Build Docker image (${{ matrix.platform }})
+    runs-on: ubuntu-latest
+    needs: prepare
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout Dockerfile.binary from sing-box
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          path: sing-box
+          fetch-depth: 1
+          sparse-checkout: Dockerfile.binary
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Download musl CLI artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: archive-input
+          github-token: ${{ github.token }}
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.build_run_id }}
+
+      - name: Verify archive and prepare Docker build context
+        id: context
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          ARCH: ${{ matrix.arch }}
+          ARCHIVE_PATH: ${{ matrix.archive_path }}
+          EXPECTED_SHA256: ${{ matrix.expected_sha256 }}
+          EXPECTED_SIZE: ${{ matrix.expected_size }}
+        run: |
+          set -euo pipefail
+
+          checked_out_sha=$(git -C sing-box rev-parse HEAD)
+          if [[ "$checked_out_sha" != "$SOURCE_SHA" ]]; then
+            echo "sing-box checkout mismatch: expected $SOURCE_SHA, got $checked_out_sha" >&2
+            exit 1
+          fi
+          if [[ ! -f sing-box/Dockerfile.binary || -L sing-box/Dockerfile.binary ]]; then
+            echo "Dockerfile.binary not found as a regular file at ${SOURCE_SHA}" >&2
+            exit 1
+          fi
+
+          archive_file="archive-input/${ARCHIVE_PATH}"
+          if [[ ! -f "$archive_file" || -L "$archive_file" ]]; then
+            echo "expected archive file not found: $archive_file" >&2
+            exit 1
+          fi
+          entry_count=$(find archive-input -mindepth 1 | wc -l | tr -d '[:space:]')
+          if [[ "$entry_count" != "1" ]]; then
+            echo "unexpected extra files in archive-input (count=$entry_count)" >&2
+            exit 1
+          fi
+
+          actual_size=$(stat -c '%s' "$archive_file")
+          if [[ "$actual_size" != "$EXPECTED_SIZE" ]]; then
+            echo "archive size mismatch for ${ARCHIVE_PATH}: expected ${EXPECTED_SIZE}, got ${actual_size}" >&2
+            exit 1
+          fi
+          actual_sha256=$(sha256sum "$archive_file" | awk '{print $1}')
+          if [[ "$actual_sha256" != "$EXPECTED_SHA256" ]]; then
+            echo "archive sha256 mismatch for ${ARCHIVE_PATH}: expected ${EXPECTED_SHA256}, got ${actual_sha256}" >&2
+            exit 1
+          fi
+
+          context_dir="${RUNNER_TEMP}/docker-context-${ARCH}"
+          rm -rf "$context_dir"
+          mkdir -p "$context_dir"
+          cp sing-box/Dockerfile.binary "${context_dir}/Dockerfile.binary"
+
+          expected_member="sing-box-${VERSION}-linux-${ARCH}-musl/sing-box"
+          output_binary="${context_dir}/sing-box-${ARCH}"
+
+          python3 - "$archive_file" "$expected_member" "$output_binary" <<'EOF'
+          import os
+          import posixpath
+          import shutil
+          import sys
+          import tarfile
+
+          archive_path, expected_member, output_binary = sys.argv[1:4]
+
+          with tarfile.open(archive_path, mode="r:gz") as tf:
+              matches = []
+              for member in tf.getmembers():
+                  raw_name = member.name
+                  if raw_name.startswith("/") or ".." in raw_name.split("/"):
+                      raise SystemExit(f"unsafe tar member path: {raw_name}")
+                  normalized = posixpath.normpath(raw_name)
+                  if normalized == expected_member:
+                      matches.append(member)
+
+              if len(matches) != 1:
+                  raise SystemExit(f"expected exactly 1 member '{expected_member}', found {len(matches)}")
+
+              target = matches[0]
+              if not target.isreg():
+                  raise SystemExit(f"tar member '{expected_member}' is not a regular file")
+              if target.size <= 0:
+                  raise SystemExit(f"tar member '{expected_member}' is empty")
+
+              src = tf.extractfile(target)
+              if src is None:
+                  raise SystemExit(f"failed to open tar member '{expected_member}'")
+              with src, open(output_binary, "wb") as dst:
+                  shutil.copyfileobj(src, dst)
+
+          os.chmod(output_binary, 0o755)
+          EOF
+
+          ls -la "$context_dir"
+          echo "context_dir=${context_dir}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Check GHCR authentication mode
+        env:
+          HAS_GHCR_TOKEN: ${{ secrets.GHCR_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_GHCR_TOKEN" == "true" ]]; then
+            echo "Authenticating to ${REGISTRY} (${REGISTRY_IMAGE}) using GHCR_TOKEN secret"
+          else
+            echo "Authenticating to ${REGISTRY} (${REGISTRY_IMAGE}) using default GITHUB_TOKEN"
+          fi
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.GHCR_TOKEN != '' && github.repository_owner || github.actor }}
+          password: ${{ secrets.GHCR_TOKEN != '' && secrets.GHCR_TOKEN || github.token }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          platforms: ${{ matrix.platform }}
+          context: ${{ steps.context.outputs.context_dir }}
+          file: ${{ steps.context.outputs.context_dir }}/Dockerfile.binary
+          labels: |
+            org.opencontainers.image.title=sing-box
+            org.opencontainers.image.source=https://github.com/reF1nd/sing-box
+            org.opencontainers.image.url=https://github.com/reF1nd/sing-box
+            org.opencontainers.image.revision=${{ needs.prepare.outputs.source_sha }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+          outputs: type=image,name=${{ env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "invalid image digest: $DIGEST" >&2
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/digest"
+          printf '%s\n' "$DIGEST" > "${RUNNER_TEMP}/digest/digest.txt"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-digest-${{ inputs.build_run_id }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digest/digest.txt
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  merge:
+    name: Create multi-arch manifest
+    runs-on: ubuntu-latest
+    needs: [prepare, build_image]
+    concurrency:
+      group: sing-box-docker-ghcr-ref1nd-sing-box
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+      image_digest: ${{ steps.publish.outputs.image_digest }}
+      version_tag: ${{ needs.prepare.outputs.version_tag }}
+      rolling_tag: ${{ needs.prepare.outputs.rolling_tag }}
+    steps:
+      - name: Download amd64 digest
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-digest-${{ inputs.build_run_id }}-amd64
+          path: digests/amd64
+
+      - name: Download arm64 digest
+        uses: actions/download-artifact@v8
+        with:
+          name: docker-digest-${{ inputs.build_run_id }}-arm64
+          path: digests/arm64
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Check GHCR authentication mode
+        env:
+          HAS_GHCR_TOKEN: ${{ secrets.GHCR_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_GHCR_TOKEN" == "true" ]]; then
+            echo "Authenticating to ${REGISTRY} (${REGISTRY_IMAGE}) using GHCR_TOKEN secret"
+          else
+            echo "Authenticating to ${REGISTRY} (${REGISTRY_IMAGE}) using default GITHUB_TOKEN"
+          fi
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.GHCR_TOKEN != '' && github.repository_owner || github.actor }}
+          password: ${{ secrets.GHCR_TOKEN != '' && secrets.GHCR_TOKEN || github.token }}
+
+      - name: Create manifest list and verify
+        id: publish
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+          VERSION_TAG: ${{ needs.prepare.outputs.version_tag }}
+          ROLLING_TAG: ${{ needs.prepare.outputs.rolling_tag }}
+          CHANNEL: ${{ inputs.channel }}
+          BUILD_RUN_ID: ${{ inputs.build_run_id }}
+        run: |
+          set -euo pipefail
+          shopt -s inherit_errexit
+
+          read_digest() {
+            local file="$1"
+            if [[ ! -f "$file" || -L "$file" ]]; then
+              echo "missing digest file: $file" >&2
+              return 1
+            fi
+            local line_count
+            line_count=$(wc -l < "$file" | tr -d '[:space:]')
+            if [[ "$line_count" != "1" ]]; then
+              echo "expected 1 line in $file, got $line_count" >&2
+              return 1
+            fi
+            local digest
+            digest=$(<"$file")
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "invalid digest in $file: $digest" >&2
+              return 1
+            fi
+            printf '%s' "$digest"
+          }
+
+          amd64_digest=$(read_digest "digests/amd64/digest.txt")
+          arm64_digest=$(read_digest "digests/arm64/digest.txt")
+          if [[ "$amd64_digest" == "$arm64_digest" ]]; then
+            echo "amd64 and arm64 digests unexpectedly identical: $amd64_digest" >&2
+            exit 1
+          fi
+
+          resolve_platform_digest() {
+            local input_digest="$1"
+            local expected_platform="$2"
+            local raw_file
+            raw_file=$(mktemp)
+            if ! docker buildx imagetools inspect --raw "${REGISTRY_IMAGE}@${input_digest}" > "$raw_file"; then
+              rm -f "$raw_file"
+              echo "failed to inspect raw manifest for ${input_digest}" >&2
+              return 1
+            fi
+            local resolved
+            if ! resolved=$(jq -r \
+              --arg input_digest "$input_digest" \
+              --arg expected_platform "$expected_platform" '
+              if (.manifests | type == "array") then
+                [
+                  .manifests[]
+                  | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                  | select((.platform.os // "") != "unknown")
+                  | select("\(.platform.os)/\(.platform.architecture)" == $expected_platform)
+                  | .digest
+                ] as $matches
+                | if ($matches | length) == 1 then
+                    $matches[0]
+                  else
+                    error("expected 1 manifest for \($expected_platform) inside \($input_digest), found \($matches | length)")
+                  end
+              else
+                $input_digest
+              end' "$raw_file"); then
+              rm -f "$raw_file"
+              return 1
+            fi
+            rm -f "$raw_file"
+            if [[ ! "$resolved" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "invalid resolved digest for ${expected_platform}: ${resolved}" >&2
+              return 1
+            fi
+            printf '%s' "$resolved"
+          }
+
+          expected_amd64_manifest=$(resolve_platform_digest "$amd64_digest" "linux/amd64")
+          expected_arm64_manifest=$(resolve_platform_digest "$arm64_digest" "linux/arm64")
+
+          tag_args=(-t "${REGISTRY_IMAGE}:${VERSION_TAG}")
+          tags_to_verify=("$VERSION_TAG")
+          if [[ -n "$ROLLING_TAG" ]]; then
+            tag_args+=(-t "${REGISTRY_IMAGE}:${ROLLING_TAG}")
+            tags_to_verify+=("$ROLLING_TAG")
+          fi
+
+          docker buildx imagetools create \
+            "${tag_args[@]}" \
+            --annotation "index:org.opencontainers.image.title=sing-box" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/reF1nd/sing-box" \
+            --annotation "index:org.opencontainers.image.url=https://github.com/reF1nd/sing-box" \
+            --annotation "index:org.opencontainers.image.revision=${SOURCE_SHA}" \
+            --annotation "index:org.opencontainers.image.version=${VERSION}" \
+            "${REGISTRY_IMAGE}@${amd64_digest}" \
+            "${REGISTRY_IMAGE}@${arm64_digest}"
+
+          verify_index() {
+            local tag="$1"
+            local raw_file
+            raw_file=$(mktemp)
+            if ! docker buildx imagetools inspect --raw "${REGISTRY_IMAGE}:${tag}" > "$raw_file"; then
+              rm -f "$raw_file"
+              echo "failed to inspect raw index for ${REGISTRY_IMAGE}:${tag}" >&2
+              return 1
+            fi
+            local digest
+            digest="sha256:$(sha256sum "$raw_file" | awk '{print $1}')"
+            if ! jq -e \
+              --arg amd64_digest "$expected_amd64_manifest" \
+              --arg arm64_digest "$expected_arm64_manifest" \
+              '(.manifests | type == "array")
+                and (
+                  [.manifests[]
+                    | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                    | select((.platform.os // "") != "unknown")
+                    | {
+                        platform: "\(.platform.os)/\(.platform.architecture)",
+                        digest: .digest
+                      }
+                  ] | sort_by(.platform)
+                ) == [
+                  {platform: "linux/amd64", digest: $amd64_digest},
+                  {platform: "linux/arm64", digest: $arm64_digest}
+                ]' \
+              "$raw_file" >/dev/null; then
+              rm -f "$raw_file"
+              echo "index verification failed for ${REGISTRY_IMAGE}:${tag}" >&2
+              return 1
+            fi
+            rm -f "$raw_file"
+            printf '%s' "$digest"
+          }
+
+          index_digest=""
+          for tag in "${tags_to_verify[@]}"; do
+            tag_digest=$(verify_index "$tag")
+            if [[ -z "$index_digest" ]]; then
+              index_digest="$tag_digest"
+            elif [[ "$tag_digest" != "$index_digest" ]]; then
+              echo "index digest mismatch for tag ${tag}: expected ${index_digest}, got ${tag_digest}" >&2
+              exit 1
+            fi
+          done
+
+          docker buildx imagetools inspect "${REGISTRY_IMAGE}:${VERSION_TAG}"
+          if [[ -n "$ROLLING_TAG" ]]; then
+            docker buildx imagetools inspect "${REGISTRY_IMAGE}:${ROLLING_TAG}"
+          fi
+
+          {
+            echo "image=${REGISTRY_IMAGE}"
+            echo "image_digest=${index_digest}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Published Docker Image"
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Image | \`${REGISTRY_IMAGE}\` |"
+            echo "| Channel | \`${CHANNEL}\` |"
+            echo "| Version Tag | \`${VERSION_TAG}\` |"
+            echo "| Rolling Tag | \`${ROLLING_TAG:-skipped}\` |"
+            echo "| Index Digest | \`${index_digest}\` |"
+            echo "| Platforms | \`linux/amd64\`, \`linux/arm64\` |"
+            echo "| sing-box Commit | [\`${SOURCE_SHA}\`](https://github.com/${SOURCE_REPOSITORY}/commit/${SOURCE_SHA}) |"
+            echo "| Build Run ID | [${BUILD_RUN_ID}](https://github.com/${GITHUB_REPOSITORY}/actions/runs/${BUILD_RUN_ID}) |"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${REGISTRY_IMAGE}:${VERSION_TAG}"
+            if [[ -n "$ROLLING_TAG" ]]; then
+              echo "docker pull ${REGISTRY_IMAGE}:${ROLLING_TAG}"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
