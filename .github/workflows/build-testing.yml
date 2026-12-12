@@ -36,8 +36,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.27.4'
-  GO_VERSION_DARWIN: '1.27.4'
+  GO_VERSION: '1.27.5'
+  GO_VERSION_DARWIN: '1.27.5'
 
 jobs:
   resolve_source:
@@ -62,11 +62,16 @@ jobs:
             echo "invalid version: $INPUT_VERSION" >&2
             exit 1
           fi
+          if [[ "$BUILD_WINDOWS_GUI" == "true" && ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid Windows version (must match X.Y.Z or X.Y.Z-prerelease): $INPUT_VERSION" >&2
+            exit 1
+          fi
           source_sha=$(git -C sing-box rev-parse HEAD)
           echo "source_sha=${source_sha}" >> "$GITHUB_OUTPUT"
           echo "Resolved sing-box source: ${source_sha}"
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          BUILD_WINDOWS_GUI: ${{ inputs.build_windows_gui }}
 
   build_cli:
     if: ${{ github.event.inputs.build_cli == 'true' }}
@@ -699,17 +704,43 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Cache Kotlin
+        id: cache-kotlin
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/kotlinc
+          key: kotlin-compiler-linux-2.4.10
+
+      - name: Setup Kotlin
+        if: steps.cache-kotlin.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 https://github.com/JetBrains/kotlin/releases/download/v2.4.10/kotlin-compiler-2.4.10.zip -o kotlin.zip
+          echo '473dd66c7a3ef4b182065b3da670466c1bf2773a9dbb0ed8b33a39fe9d4f876d  kotlin.zip' | sha256sum -c -
+          unzip -q kotlin.zip
+          rm kotlin.zip
+
+      - name: Configure Kotlin
+        working-directory: ${{ runner.temp }}
+        run: |
+          echo "$PWD/kotlinc/bin" >> "$GITHUB_PATH"
+          echo "KOTLIN_HOME=$PWD/kotlinc" >> "$GITHUB_ENV"
+
       - name: Build library
         run: |
           set -euo pipefail
           cd sing-box
-          make lib_install
-          export PATH="$PATH:$(go env GOPATH)/bin"
-          go run ./cmd/internal/build_libbox -target android -platform android/${{ matrix.go_arch }}
-          mkdir -p "dist/${{ matrix.go_arch }}"
-          mv libbox.aar libbox-legacy.aar "dist/${{ matrix.go_arch }}"
+          test -f experimental/libbox/ffi.json
+          make lib_android \
+            TARGET=android/${{ matrix.go_arch }} \
+            VERSION="${{ github.event.inputs.version }}" \
+            OUT="dist/${{ matrix.go_arch }}"
+          test -s "dist/${{ matrix.go_arch }}/libbox.aar"
+          test -s "dist/${{ matrix.go_arch }}/libbox-legacy.aar"
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          GOTOOLCHAIN: local
 
       - name: Upload library
         uses: actions/upload-artifact@v7
@@ -717,6 +748,7 @@ jobs:
           name: android-library-${{ matrix.go_arch }}
           path: sing-box/dist
           compression-level: 0
+          if-no-files-found: error
 
   build_android:
     if: ${{ github.event.inputs.build_android_gui == 'true' }}
@@ -797,8 +829,21 @@ jobs:
         run: |
           set -euo pipefail
           file="sing-box-for-android/version.properties"
-          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${{ github.event.inputs.version }}/" "$file"
+          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${INPUT_VERSION}/" "$file"
           grep '^VERSION_NAME=' "$file"
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+
+      - name: Verify VERSION_NAME
+        run: |
+          set -euo pipefail
+          version_name=$(grep '^VERSION_NAME=' sing-box-for-android/version.properties | cut -d'=' -f2)
+          if [[ "$version_name" != "$INPUT_VERSION" ]]; then
+            echo "Android VERSION_NAME mismatch: expected '$INPUT_VERSION', got '$version_name'" >&2
+            exit 1
+          fi
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
 
       - name: Update GO_VERSION
         run: |
@@ -826,6 +871,10 @@ jobs:
       - name: Merge libraries
         run: |
           set -euo pipefail
+          for arch in 386 amd64 arm arm64; do
+            test -s "libbox-inputs/${arch}/libbox.aar"
+            test -s "libbox-inputs/${arch}/libbox-legacy.aar"
+          done
           cd sing-box
           go run ./cmd/internal/merge_aar -output ../libbox.aar ../libbox-inputs/*/libbox.aar
           go run ./cmd/internal/merge_aar -output ../libbox-legacy.aar ../libbox-inputs/*/libbox-legacy.aar
@@ -836,30 +885,44 @@ jobs:
           cp libbox.aar libbox-legacy.aar sing-box-for-android/app/libs/
 
       - name: Decode Keystore
-        run: echo "${{ secrets.RELEASE_KEYSTORE_FILE }}" | base64 -d > sing-box-for-android/app/release.keystore
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_KEYSTORE_FILE" | base64 -d > sing-box-for-android/app/release.keystore
+        env:
+          RELEASE_KEYSTORE_FILE: ${{ secrets.RELEASE_KEYSTORE_FILE }}
 
       - name: Build APK
         run: |
+          set -euo pipefail
           cd sing-box-for-android
           chmod +x gradlew
-          ./gradlew --build-cache --parallel ${{ matrix.task }} \
-            -Pandroid.injected.signing.store.file=$(pwd)/app/release.keystore \
-            -Pandroid.injected.signing.store.password="${{ secrets.RELEASE_KEYSTORE_PASSWORD }}" \
-            -Pandroid.injected.signing.key.alias="${{ secrets.RELEASE_KEY_ALIAS }}" \
-            -Pandroid.injected.signing.key.password="${{ secrets.RELEASE_KEY_PASSWORD }}"
+          ./gradlew --build-cache --parallel "$GRADLE_TASK" \
+            "-Pandroid.injected.signing.store.file=$(pwd)/app/release.keystore" \
+            "-Pandroid.injected.signing.store.password=${RELEASE_KEYSTORE_PASSWORD}" \
+            "-Pandroid.injected.signing.key.alias=${RELEASE_KEY_ALIAS}" \
+            "-Pandroid.injected.signing.key.password=${RELEASE_KEY_PASSWORD}"
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          GRADLE_TASK: ${{ matrix.task }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
 
       - name: Prepare upload
         run: |
           set -euo pipefail
+          shopt -s failglob
           mkdir -p dist
-          cp sing-box-for-android/${{ matrix.output }} dist
-          if [[ "${{ matrix.variant }}" == "other" ]]; then
+          cp -- "sing-box-for-android/${MATRIX_OUTPUT%/*}"/*.apk dist/
+          if [[ "$MATRIX_VARIANT" == "other" ]]; then
             printf '{\n    "version_code": %s,\n    "version_name": "%s"\n}\n' \
-              "$VERSION_CODE" "${{ github.event.inputs.version }}" > dist/SFA-version-metadata.json
+              "$VERSION_CODE" "$INPUT_VERSION" > dist/SFA-version-metadata.json
             cat dist/SFA-version-metadata.json
           fi
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          MATRIX_OUTPUT: ${{ matrix.output }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -867,21 +930,11 @@ jobs:
           name: android-apk-${{ matrix.variant }}
           path: dist
 
-  build_windows_gui:
+  build_windows_library:
     if: ${{ github.event.inputs.build_windows_gui == 'true' }}
-    name: Build Windows GUI (${{ matrix.desktop_arch }})
-    runs-on: windows-latest
+    name: Build Windows library
+    runs-on: ubuntu-latest
     needs: resolve_source
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - desktop_arch: x64
-            rust_target: x86_64-pc-windows-msvc
-          - desktop_arch: x86
-            rust_target: i686-pc-windows-msvc
-          - desktop_arch: arm64
-            rust_target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout sing-box
         uses: actions/checkout@v6
@@ -891,19 +944,12 @@ jobs:
           path: sing-box
           fetch-depth: 1
 
-      - name: Checkout sing-box-for-desktop
+      - name: Checkout sing-box-for-windows
         uses: actions/checkout@v6
         with:
-          repository: reF1nd/sing-box-for-desktop
+          repository: reF1nd/sing-box-for-windows
           ref: reF1nd-dev
-          path: sing-box-for-desktop
-          submodules: recursive
-
-      - name: Set build tag
-        shell: pwsh
-        run: |
-          $tag = "v${{ github.event.inputs.version }}"
-          git -C sing-box tag -f $tag "${{ needs.resolve_source.outputs.source_sha }}"
+          path: sing-box-for-windows
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -915,53 +961,111 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/go/pkg/mod
-          key: go-mod-desktop-windows-${{ hashFiles('sing-box/go.sum') }}
-          restore-keys: go-mod-desktop-windows-
+          key: go-mod-linux-${{ hashFiles('sing-box/go.sum') }}
+          restore-keys: go-mod-linux-
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.88.0
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
         with:
-          targets: ${{ matrix.rust_target }}
+          version: 0.17.1
 
-      - name: Cache Windows sharing module
-        uses: actions/cache@v5
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
         with:
-          path: |
-            ~/.cargo/git
-            ~/.cargo/registry
-            sing-box-for-desktop/bin/windows-share-toolchain/cargo-target
-          key: windows-share-${{ matrix.rust_target }}-${{ hashFiles('sing-box-for-desktop/native/windows-share/Cargo.lock') }}
-          restore-keys: windows-share-${{ matrix.rust_target }}-
+          dotnet-version: 11.0.x
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4.4.0
+      - name: Set build tag
+        run: |
+          set -euo pipefail
+          git -C sing-box tag -l | xargs -r git -C sing-box tag -d
+          git -C sing-box tag -f "v${INPUT_VERSION}" "$SOURCE_SHA"
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          SOURCE_SHA: ${{ needs.resolve_source.outputs.source_sha }}
+
+      - name: Update Windows version
+        run: |
+          set -euo pipefail
+          cd sing-box
+          test -f experimental/libbox/ffi.json
+          go run -v ./cmd/internal/update_windows_version
+          grep -Fq "<Version>${INPUT_VERSION}</Version>" ../sing-box-for-windows/Directory.Build.props
+        env:
+          GOTOOLCHAIN: local
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+
+      - name: Build libbox and collect Windows dependencies
+        run: |
+          set -euo pipefail
+          make -C sing-box-for-windows libbox VERSION="$INPUT_VERSION"
+        env:
+          GOTOOLCHAIN: local
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+
+      - name: Verify Windows dependencies
+        run: |
+          set -euo pipefail
+          test -s sing-box-for-windows/build/nuget/SagerNet.Libbox.0.0.0-local.nupkg
+          test -s sing-box-for-windows/build/native/win-x64/libcronet.dll
+          test -s sing-box-for-windows/build/native/win-arm64/libcronet.dll
+          test -s sing-box-for-windows/build/native/win-x64/WinDivert64.sys
+          test -s sing-box-for-windows/build/native/win-x64/wintun.dll
+          test -s sing-box-for-windows/build/native/win-arm64/wintun.dll
+          test -s sing-box-for-windows/build/native/win-x64/licenses/wintun.txt
+          test -s sing-box-for-windows/build/native/win-arm64/licenses/wintun.txt
+
+      - name: Upload Windows client and library
+        uses: actions/upload-artifact@v7
         with:
-          package_json_file: sing-box-for-desktop/package.json
+          name: windows-client
+          path: sing-box-for-windows
+          compression-level: 0
+          if-no-files-found: error
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v6
+  build_windows_gui:
+    if: ${{ github.event.inputs.build_windows_gui == 'true' }}
+    name: Build Windows GUI (${{ matrix.arch }})
+    runs-on: windows-2025-vs2026
+    needs: [resolve_source, build_windows_library]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+          - arch: arm64
+    steps:
+      - name: Download Windows client and library
+        uses: actions/download-artifact@v8
         with:
-          node-version-file: sing-box-for-desktop/package.json
-          cache: pnpm
-          cache-dependency-path: |
-            sing-box-for-desktop/pnpm-lock.yaml
-            sing-box-for-desktop/dashboard/pnpm-lock.yaml
+          name: windows-client
+          path: sing-box-for-windows
 
-      - name: Update version
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+
+      - name: Install packaging tools
         shell: pwsh
         run: |
-          $versionPath = 'sing-box-for-desktop/version.json'
-          $versionMetadata = Get-Content -Raw $versionPath | ConvertFrom-Json
-          $versionMetadata.version = $env:DESKTOP_VERSION
-          $versionMetadata | Add-Member -NotePropertyName go_version -NotePropertyValue "go$($env:GO_VERSION)" -Force
-          $versionMetadata | ConvertTo-Json -Depth 100 | Set-Content -Encoding utf8NoBOM $versionPath
-          Get-Content $versionPath
+          choco install make nsis -y --no-progress
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+
+      - name: Publish client and service
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./sing-box-for-windows/Build.ps1 `
+            -Architecture $env:TARGET_ARCH `
+            -Version $env:INPUT_VERSION
         env:
-          DESKTOP_VERSION: ${{ github.event.inputs.version }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
 
       - name: Setup signing
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATES_P12)) {
             throw 'WINDOWS_CERTIFICATES_P12 is not configured'
           }
@@ -975,34 +1079,265 @@ jobs:
               certificateFile = $certificatePath
               certificatePassword = $env:WINDOWS_P12_PASSWORD
             }
-          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8NoBOM sing-box-for-desktop/signing.local.json
+          } | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8NoBOM sing-box-for-windows/signing.local.json
         env:
           WINDOWS_CERTIFICATES_P12: ${{ secrets.WINDOWS_CERTIFICATES_P12 }}
           WINDOWS_P12_PASSWORD: ${{ secrets.WINDOWS_P12_PASSWORD }}
 
-      - name: Install dependencies
-        run: pnpm -C sing-box-for-desktop install
-
-      - name: Build
-        run: pnpm -C sing-box-for-desktop package:win -- ${{ matrix.desktop_arch }}
+      - name: Sign and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C sing-box-for-windows setup \
+            ARCH="$TARGET_ARCH" \
+            VERSION="$INPUT_VERSION"
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
 
       - name: Prepare upload
         shell: pwsh
         run: |
-          $artifacts = @(Get-ChildItem sing-box-for-desktop/release/SFW-*.exe -File)
-          if ($artifacts.Count -ne 1) {
-            throw "expected 1 Windows installer for ${{ matrix.desktop_arch }}, found $($artifacts.Count)"
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+
+          public static class AuthenticodeVerifier {
+            public const uint CertEUntrustedRoot = 0x800B0109u;
+            public const uint CertEChaining = 0x800B010Au;
+
+            private const uint WTD_UI_NONE = 2;
+            private const uint WTD_REVOKE_NONE = 0;
+            private const uint WTD_CHOICE_FILE = 1;
+            private const uint WTD_STATEACTION_VERIFY = 1;
+            private const uint WTD_STATEACTION_CLOSE = 2;
+            private const uint WTD_REVOCATION_CHECK_NONE = 0x10;
+            private const uint WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000;
+            private const uint WTD_DISABLE_MD2_MD4 = 0x2000;
+            private const uint WTD_UICONTEXT_EXECUTE = 0;
+            private static readonly Guid WINTRUST_ACTION_GENERIC_VERIFY_V2 =
+              new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct WinTrustFileInfo {
+              public uint cbStruct;
+              public IntPtr pcwszFilePath;
+              public IntPtr hFile;
+              public IntPtr pgKnownSubject;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct WinTrustData {
+              public uint cbStruct;
+              public IntPtr pPolicyCallbackData;
+              public IntPtr pSIPClientData;
+              public uint dwUIChoice;
+              public uint fdwRevocationChecks;
+              public uint dwUnionChoice;
+              public IntPtr pFile;
+              public uint dwStateAction;
+              public IntPtr hWVTStateData;
+              public IntPtr pwszURLReference;
+              public uint dwProvFlags;
+              public uint dwUIContext;
+              public IntPtr pSignatureSettings;
+            }
+
+            [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = false)]
+            private static extern uint WinVerifyTrust(
+              IntPtr hwnd,
+              ref Guid pgActionID,
+              ref WinTrustData pWVTData);
+
+            public static uint Verify(string filePath) {
+              IntPtr pathPtr = Marshal.StringToHGlobalUni(filePath);
+              IntPtr fileInfoPtr = Marshal.AllocHGlobal(Marshal.SizeOf<WinTrustFileInfo>());
+              try {
+                var fileInfo = new WinTrustFileInfo {
+                  cbStruct = (uint)Marshal.SizeOf<WinTrustFileInfo>(),
+                  pcwszFilePath = pathPtr,
+                  hFile = IntPtr.Zero,
+                  pgKnownSubject = IntPtr.Zero,
+                };
+                Marshal.StructureToPtr(fileInfo, fileInfoPtr, false);
+                var data = new WinTrustData {
+                  cbStruct = (uint)Marshal.SizeOf<WinTrustData>(),
+                  dwUIChoice = WTD_UI_NONE,
+                  fdwRevocationChecks = WTD_REVOKE_NONE,
+                  dwUnionChoice = WTD_CHOICE_FILE,
+                  pFile = fileInfoPtr,
+                  dwStateAction = WTD_STATEACTION_VERIFY,
+                  dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE | WTD_DISABLE_MD2_MD4,
+                  dwUIContext = WTD_UICONTEXT_EXECUTE,
+                };
+                var action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                uint result = WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+                data.dwStateAction = WTD_STATEACTION_CLOSE;
+                uint closeResult = WinVerifyTrust(new IntPtr(-1), ref action, ref data);
+                if ((result == 0 || result == CertEUntrustedRoot || result == CertEChaining) && closeResult != 0) {
+                  return closeResult;
+                }
+                return result;
+              } finally {
+                Marshal.FreeHGlobal(fileInfoPtr);
+                Marshal.FreeHGlobal(pathPtr);
+              }
+            }
+          }
+          '@
+
+          $expected = "sing-box-for-windows/build/SFW-$($env:INPUT_VERSION)-$($env:TARGET_ARCH).exe"
+          if (!(Test-Path -LiteralPath $expected -PathType Leaf)) {
+            throw "expected Windows installer not found: $expected"
+          }
+          $item = Get-Item -LiteralPath $expected
+          if ($item.Length -le 0) {
+            throw "Windows installer is empty: $expected"
+          }
+
+          $certificatePath = Join-Path $env:RUNNER_TEMP 'windows-signing.p12'
+          $certs = [System.Security.Cryptography.X509Certificates.X509Certificate2Collection]::new()
+          try {
+            $certs.Import(
+              $certificatePath,
+              $env:WINDOWS_P12_PASSWORD,
+              [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+            )
+            $signingCerts = @($certs | Where-Object { $_.HasPrivateKey })
+            if ($signingCerts.Count -ne 1) {
+              throw "Expected exactly one private-key certificate in windows-signing.p12, found $($signingCerts.Count)"
+            }
+            $expectedRaw = $signingCerts[0].RawData
+
+            $signedFiles = @(
+              $item.FullName,
+              (Get-Item -LiteralPath "sing-box-for-windows/build/SFW-win-$($env:TARGET_ARCH)/SFW-reF1nd.exe").FullName,
+              (Get-Item -LiteralPath "sing-box-for-windows/build/SFW-win-$($env:TARGET_ARCH)/SFW.Service-reF1nd.exe").FullName,
+              (Get-Item -LiteralPath "sing-box-for-windows/build/SFW-win-$($env:TARGET_ARCH)/Libbox.dll").FullName
+            )
+
+            foreach ($filePath in $signedFiles) {
+              $signature = Get-AuthenticodeSignature -FilePath $filePath
+              if ($null -eq $signature.SignerCertificate) {
+                throw "Missing Authenticode signer certificate for ${filePath}: $($signature.Status) ($($signature.StatusMessage))"
+              }
+              $signerCert = $signature.SignerCertificate
+              if (-not [System.Linq.Enumerable]::SequenceEqual($signerCert.RawData, $expectedRaw)) {
+                throw "Authenticode signer certificate mismatch for ${filePath}: got $($signerCert.Thumbprint)"
+              }
+              $ekuOids = @(
+                $signerCert.Extensions |
+                  Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] } |
+                  ForEach-Object { $_.EnhancedKeyUsages } |
+                  ForEach-Object { $_.Value }
+              )
+              if (-not ($ekuOids -contains '1.3.6.1.5.5.7.3.3' -or $ekuOids -contains '2.5.29.37.0')) {
+                throw "Authenticode signer certificate is not valid for code signing: $filePath"
+              }
+              $trustResult = [AuthenticodeVerifier]::Verify($filePath)
+              if ($trustResult -eq [AuthenticodeVerifier]::CertEUntrustedRoot -or $trustResult -eq [AuthenticodeVerifier]::CertEChaining) {
+                if (-not [System.Linq.Enumerable]::SequenceEqual($signerCert.SubjectName.RawData, $signerCert.IssuerName.RawData)) {
+                  throw "Untrusted Authenticode signer certificate is not self-signed: $filePath"
+                }
+                $now = [DateTimeOffset]::UtcNow
+                if ($now -lt $signerCert.NotBefore.ToUniversalTime() -or $now -gt $signerCert.NotAfter.ToUniversalTime()) {
+                  throw "Untrusted Authenticode signer certificate is not currently valid: $filePath"
+                }
+                $chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new()
+                try {
+                  $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+                  $chain.ChainPolicy.TrustMode = [System.Security.Cryptography.X509Certificates.X509ChainTrustMode]::CustomRootTrust
+                  [void]$chain.ChainPolicy.CustomTrustStore.Add($signerCert)
+                  if (-not $chain.Build($signerCert)) {
+                    $reasons = ($chain.ChainStatus | ForEach-Object { "$($_.Status): $($_.StatusInformation.Trim())" }) -join '; '
+                    throw "Untrusted self-signed Authenticode signer failed validation for ${filePath}: $reasons"
+                  }
+                } finally {
+                  $chain.Dispose()
+                }
+              } elseif ($trustResult -ne 0) {
+                throw ("Windows Authenticode verification failed for {0}: 0x{1:X8} ({2}: {3})" -f $filePath, $trustResult, $signature.Status, $signature.StatusMessage)
+              }
+            }
+          } finally {
+            foreach ($cert in $certs) {
+              $cert.Dispose()
+            }
+          }
+
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item -LiteralPath $item.FullName -Destination dist
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          WINDOWS_P12_PASSWORD: ${{ secrets.WINDOWS_P12_PASSWORD }}
+
+      - name: Cleanup signing credentials
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $errors = @()
+          foreach ($path in @(
+            'sing-box-for-windows/signing.local.json',
+            (Join-Path $env:RUNNER_TEMP 'windows-signing.p12')
+          )) {
+            if (Test-Path -LiteralPath $path) {
+              try {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+              } catch {
+                $errors += "Failed to remove ${path}: $_"
+              }
+              if (Test-Path -LiteralPath $path) {
+                $errors += "Signing credential still exists after cleanup: $path"
+              }
+            }
+          }
+          if ($errors.Count -gt 0) {
+            throw ($errors -join "`n")
+          }
+
+      - name: Archive NativeAOT symbols
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $native = "bin/Release/*/win-$($env:TARGET_ARCH)/native"
+          $clientSymbols = @(Get-Item -Path "sing-box-for-windows/SFW/$native/SFW-reF1nd.pdb" -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })
+          $serviceSymbols = @(Get-Item -Path "sing-box-for-windows/Service/$native/SFW.Service-reF1nd.pdb" -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer })
+          if ($clientSymbols.Count -ne 1 -or $clientSymbols[0].Length -le 0) {
+            throw "Expected exactly one non-empty native symbol for SFW-reF1nd.pdb, found $($clientSymbols.Count)"
+          }
+          if ($serviceSymbols.Count -ne 1 -or $serviceSymbols[0].Length -le 0) {
+            throw "Expected exactly one non-empty native symbol for SFW.Service-reF1nd.pdb, found $($serviceSymbols.Count)"
           }
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item $artifacts.FullName dist
+          $archivePath = Join-Path 'dist' "SFW-$($env:INPUT_VERSION)-$($env:TARGET_ARCH).pdb.zip"
+          Compress-Archive -LiteralPath @($clientSymbols[0].FullName, $serviceSymbols[0].FullName) -DestinationPath $archivePath -Force
+          $archiveItem = Get-Item -LiteralPath $archivePath
+          if ($archiveItem.Length -le 0) {
+            throw "Windows symbol archive is empty: $archivePath"
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archiveItem.FullName)
+          try {
+            $entries = @($zip.Entries | ForEach-Object { $_.FullName } | Sort-Object)
+            if (($entries -join ',') -ne 'SFW-reF1nd.pdb,SFW.Service-reF1nd.pdb') {
+              throw "Unexpected entries in ${archivePath}: $($entries -join ', ')"
+            }
+          } finally {
+            $zip.Dispose()
+          }
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: windows-gui-${{ matrix.desktop_arch }}
+          name: windows-gui-${{ matrix.arch }}
           path: dist
+          if-no-files-found: error
 
   build_linux_gui:
     if: ${{ github.event.inputs.build_linux_gui == 'true' }}
@@ -1015,16 +1350,10 @@ jobs:
         include:
           - desktop_arch: x64
             go_arch: amd64
-            go_arm: ''
             rust_target: x86_64-unknown-linux-gnu
           - desktop_arch: arm64
             go_arch: arm64
-            go_arm: ''
             rust_target: aarch64-unknown-linux-gnu
-          - desktop_arch: armv7l
-            go_arch: arm
-            go_arm: '7'
-            rust_target: armv7-unknown-linux-gnueabihf
     steps:
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -1083,7 +1412,7 @@ jobs:
           restore-keys: wayland-menu-${{ matrix.rust_target }}-
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4.4.0
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: sing-box-for-desktop/package.json
 
@@ -1149,7 +1478,6 @@ jobs:
         run: pnpm -C sing-box-for-desktop package:linux -- deb rpm pacman ${{ matrix.desktop_arch }}
         env:
           CGO_ENABLED: '0'
-          GOARM: ${{ matrix.go_arm }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup package signing
@@ -1203,17 +1531,15 @@ jobs:
       - name: Prepare upload
         run: |
           shopt -s nullglob
-          artifacts=(
-            sing-box-for-desktop/release/SFL-*.deb
-            sing-box-for-desktop/release/SFL-*.rpm
-            sing-box-for-desktop/release/SFL-*.pkg.tar.zst
-          )
-          if (( ${#artifacts[@]} != 3 )); then
-            echo "expected 3 Linux packages, found ${#artifacts[@]}" >&2
+          debs=(sing-box-for-desktop/release/SFL-*.deb)
+          rpms=(sing-box-for-desktop/release/SFL-*.rpm)
+          pacmans=(sing-box-for-desktop/release/SFL-*.pkg.tar.zst)
+          if (( ${#debs[@]} != 1 || ${#rpms[@]} != 1 || ${#pacmans[@]} != 1 )); then
+            echo "expected 1 deb, 1 rpm, and 1 pkg.tar.zst, found deb=${#debs[@]} rpm=${#rpms[@]} pkg.tar.zst=${#pacmans[@]}" >&2
             exit 1
           fi
           mkdir -p dist
-          cp "${artifacts[@]}" dist
+          cp "${debs[@]}" "${rpms[@]}" "${pacmans[@]}" dist
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -1224,8 +1550,24 @@ jobs:
   finalize_build:
     name: Finalize build artifacts
     runs-on: ubuntu-latest
-    needs: [resolve_source, build_cli, build_android_library, build_android, build_windows_gui, build_linux_gui]
-    if: ${{ always() && needs.resolve_source.result == 'success' && (inputs.build_cli || inputs.build_android_gui || inputs.build_windows_gui || inputs.build_linux_gui) && (!inputs.build_cli || needs.build_cli.result == 'success') && (!inputs.build_android_gui || (needs.build_android_library.result == 'success' && needs.build_android.result == 'success')) && (!inputs.build_windows_gui || needs.build_windows_gui.result == 'success') && (!inputs.build_linux_gui || needs.build_linux_gui.result == 'success') }}
+    needs:
+      - resolve_source
+      - build_cli
+      - build_android_library
+      - build_android
+      - build_windows_library
+      - build_windows_gui
+      - build_linux_gui
+    if: >-
+      ${{
+        always() &&
+        needs.resolve_source.result == 'success' &&
+        (inputs.build_cli || inputs.build_android_gui || inputs.build_windows_gui || inputs.build_linux_gui) &&
+        (!inputs.build_cli || needs.build_cli.result == 'success') &&
+        (!inputs.build_android_gui || (needs.build_android_library.result == 'success' && needs.build_android.result == 'success')) &&
+        (!inputs.build_windows_gui || (needs.build_windows_library.result == 'success' && needs.build_windows_gui.result == 'success')) &&
+        (!inputs.build_linux_gui || needs.build_linux_gui.result == 'success')
+      }}
     permissions:
       actions: read
       contents: read
@@ -1283,11 +1625,11 @@ jobs:
 
           jq -n \
             --arg workflow '.github/workflows/build-testing.yml' \
-            --arg repository "${{ github.repository }}" \
-            --arg head_branch "${{ github.ref_name }}" \
-            --arg head_sha "${{ github.sha }}" \
-            --arg version "${{ inputs.version }}" \
-            --arg source_sha "${{ needs.resolve_source.outputs.source_sha }}" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg head_branch "$GITHUB_REF_NAME" \
+            --arg head_sha "$GITHUB_SHA" \
+            --arg version "$INPUT_VERSION" \
+            --arg source_sha "$SOURCE_SHA" \
             --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --argjson run_id "${{ github.run_id }}" \
             --argjson run_attempt "${{ github.run_attempt }}" \
@@ -1318,6 +1660,12 @@ jobs:
 
           jq -e '.artifacts | length > 0' build-manifest.json >/dev/null
           cat build-manifest.json
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          INPUT_VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ needs.resolve_source.outputs.source_sha }}
 
       - name: Attest build provenance
         uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6 # v4.2.0
