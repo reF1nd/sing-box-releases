@@ -36,8 +36,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.26.11'
-  GO_VERSION_DARWIN: '1.26.11'
+  GO_VERSION: '1.26.12'
+  GO_VERSION_DARWIN: '1.26.12'
 
 jobs:
   resolve_source:
@@ -802,8 +802,21 @@ jobs:
         run: |
           set -euo pipefail
           file="sing-box-for-android/version.properties"
-          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${{ github.event.inputs.version }}/" "$file"
+          sed -i "s/^VERSION_NAME=.*/VERSION_NAME=${INPUT_VERSION}/" "$file"
           grep '^VERSION_NAME=' "$file"
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+
+      - name: Verify VERSION_NAME
+        run: |
+          set -euo pipefail
+          version_name=$(grep '^VERSION_NAME=' sing-box-for-android/version.properties | cut -d'=' -f2)
+          if [[ "$version_name" != "$INPUT_VERSION" ]]; then
+            echo "Android VERSION_NAME mismatch: expected '$INPUT_VERSION', got '$version_name'" >&2
+            exit 1
+          fi
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
 
       - name: Update GO_VERSION
         run: |
@@ -831,6 +844,10 @@ jobs:
       - name: Merge libraries
         run: |
           set -euo pipefail
+          for arch in 386 amd64 arm arm64; do
+            test -s "libbox-inputs/${arch}/libbox.aar"
+            test -s "libbox-inputs/${arch}/libbox-legacy.aar"
+          done
           cd sing-box
           go run ./cmd/internal/merge_aar -output ../libbox.aar ../libbox-inputs/*/libbox.aar
           go run ./cmd/internal/merge_aar -output ../libbox-legacy.aar ../libbox-inputs/*/libbox-legacy.aar
@@ -841,30 +858,44 @@ jobs:
           cp libbox.aar libbox-legacy.aar sing-box-for-android/app/libs/
 
       - name: Decode Keystore
-        run: echo "${{ secrets.RELEASE_KEYSTORE_FILE }}" | base64 -d > sing-box-for-android/app/release.keystore
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_KEYSTORE_FILE" | base64 -d > sing-box-for-android/app/release.keystore
+        env:
+          RELEASE_KEYSTORE_FILE: ${{ secrets.RELEASE_KEYSTORE_FILE }}
 
       - name: Build APK
         run: |
+          set -euo pipefail
           cd sing-box-for-android
           chmod +x gradlew
-          ./gradlew --build-cache --parallel ${{ matrix.task }} \
-            -Pandroid.injected.signing.store.file=$(pwd)/app/release.keystore \
-            -Pandroid.injected.signing.store.password="${{ secrets.RELEASE_KEYSTORE_PASSWORD }}" \
-            -Pandroid.injected.signing.key.alias="${{ secrets.RELEASE_KEY_ALIAS }}" \
-            -Pandroid.injected.signing.key.password="${{ secrets.RELEASE_KEY_PASSWORD }}"
+          ./gradlew --build-cache --parallel "$GRADLE_TASK" \
+            "-Pandroid.injected.signing.store.file=$(pwd)/app/release.keystore" \
+            "-Pandroid.injected.signing.store.password=${RELEASE_KEYSTORE_PASSWORD}" \
+            "-Pandroid.injected.signing.key.alias=${RELEASE_KEY_ALIAS}" \
+            "-Pandroid.injected.signing.key.password=${RELEASE_KEY_PASSWORD}"
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          GRADLE_TASK: ${{ matrix.task }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
 
       - name: Prepare upload
         run: |
           set -euo pipefail
+          shopt -s failglob
           mkdir -p dist
-          cp sing-box-for-android/${{ matrix.output }} dist
-          if [[ "${{ matrix.variant }}" == "other" ]]; then
+          cp -- "sing-box-for-android/${MATRIX_OUTPUT%/*}"/*.apk dist/
+          if [[ "$MATRIX_VARIANT" == "other" ]]; then
             printf '{\n    "version_code": %s,\n    "version_name": "%s"\n}\n' \
-              "$VERSION_CODE" "${{ github.event.inputs.version }}" > dist/SFA-version-metadata.json
+              "$VERSION_CODE" "$INPUT_VERSION" > dist/SFA-version-metadata.json
             cat dist/SFA-version-metadata.json
           fi
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          MATRIX_OUTPUT: ${{ matrix.output }}
+          MATRIX_VARIANT: ${{ matrix.variant }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -883,8 +914,6 @@ jobs:
         include:
           - desktop_arch: x64
             rust_target: x86_64-pc-windows-msvc
-          - desktop_arch: x86
-            rust_target: i686-pc-windows-msvc
           - desktop_arch: arm64
             rust_target: aarch64-pc-windows-msvc
     steps:
@@ -944,7 +973,7 @@ jobs:
           restore-keys: windows-share-${{ matrix.rust_target }}-
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4.4.0
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: sing-box-for-desktop/package.json
 
@@ -1025,16 +1054,10 @@ jobs:
         include:
           - desktop_arch: x64
             go_arch: amd64
-            go_arm: ''
             rust_target: x86_64-unknown-linux-gnu
           - desktop_arch: arm64
             go_arch: arm64
-            go_arm: ''
             rust_target: aarch64-unknown-linux-gnu
-          - desktop_arch: armv7l
-            go_arch: arm
-            go_arm: '7'
-            rust_target: armv7-unknown-linux-gnueabihf
     steps:
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -1093,7 +1116,7 @@ jobs:
           restore-keys: wayland-menu-${{ matrix.rust_target }}-
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4.4.0
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: sing-box-for-desktop/package.json
 
@@ -1159,7 +1182,6 @@ jobs:
         run: pnpm -C sing-box-for-desktop package:linux -- deb rpm pacman ${{ matrix.desktop_arch }}
         env:
           CGO_ENABLED: '0'
-          GOARM: ${{ matrix.go_arm }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Setup package signing

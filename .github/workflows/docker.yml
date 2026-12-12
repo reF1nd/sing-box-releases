@@ -357,7 +357,9 @@ jobs:
           ref: ${{ needs.prepare.outputs.source_sha }}
           path: sing-box
           fetch-depth: 1
-          sparse-checkout: Dockerfile.binary
+          sparse-checkout: |
+            /Dockerfile.binary
+            /LICENSE
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -391,6 +393,10 @@ jobs:
             echo "Dockerfile.binary not found as a regular file at ${SOURCE_SHA}" >&2
             exit 1
           fi
+          if [[ ! -f sing-box/LICENSE || -L sing-box/LICENSE || ! -s sing-box/LICENSE ]]; then
+            echo "LICENSE not found as a non-empty regular file at ${SOURCE_SHA}" >&2
+            exit 1
+          fi
 
           archive_file="archive-input/${ARCHIVE_PATH}"
           if [[ ! -f "$archive_file" || -L "$archive_file" ]]; then
@@ -418,6 +424,7 @@ jobs:
           rm -rf "$context_dir"
           mkdir -p "$context_dir"
           cp sing-box/Dockerfile.binary "${context_dir}/Dockerfile.binary"
+          cp sing-box/LICENSE "${context_dir}/LICENSE"
 
           expected_member="sing-box-${VERSION}-linux-${ARCH}-musl/sing-box"
           output_binary="${context_dir}/sing-box-${ARCH}"
